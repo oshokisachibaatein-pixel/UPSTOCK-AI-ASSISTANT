@@ -1,190 +1,211 @@
 import datetime as dt
 import math
-import requests
+from urllib.parse import quote
+
 import pandas as pd
+import requests
 import streamlit as st
 
-st.set_page_config(page_title="Upstox AI Signal Assistant", page_icon="📈", layout="wide")
-
 API_BASE = "https://api.upstox.com"
-
-st.title("📈 Upstox AI Stock Signal Assistant")
-st.caption("NSE Equity • Daily-candle swing-trading research • Signals only — no orders are placed")
+st.set_page_config(page_title="Upstox AI Trading Assistant", page_icon="📈", layout="wide")
+st.title("📈 Upstox AI Trading Assistant")
+st.caption("Research dashboard • Signals only • You decide and place every trade")
 
 with st.sidebar:
-    st.header("Settings")
-    token = st.text_input(
-        "Upstox access token",
-        type="password",
-        help="Paste your own token from Upstox Developer Apps. Never share it. This app does not save it."
-    )
-    capital = st.number_input("Trading capital (₹)", min_value=1000, max_value=1000000,
+    st.header("Account & Risk Settings")
+    token = st.text_input("Upstox access token", type="password",
+                          help="Paste your token here only. Never share it or add it to GitHub.")
+    capital = st.number_input("Capital (₹)", min_value=1000, max_value=1000000,
                               value=10000, step=1000)
-    risk_pct = st.number_input("Planned risk per trade (%)", min_value=0.1, max_value=1.0,
-                               value=0.5, step=0.1)
-    max_symbols = st.number_input("Maximum symbols to scan", min_value=1, max_value=30,
-                                  value=10, step=1)
-    st.markdown("---")
-    st.caption("Use only NSE cash-equity instrument keys from Upstox. Start with paper trading.")
+    risk_pct = st.number_input("Maximum planned risk per trade (%)",
+                               min_value=0.1, max_value=1.0, value=0.5, step=0.1)
+    st.caption("Start with paper trading. Risk limits do not guarantee a maximum loss.")
 
-st.subheader("NSE instrument keys")
-default_keys = "NSE_EQ|INE009A01021\nNSE_EQ|INE002A01018"
-keys_text = st.text_area(
-    "One Upstox instrument_key per line",
-    value=default_keys,
-    height=130,
-    help="Replace the examples with instrument keys copied from Upstox's official instruments file."
-)
-st.caption("The prefilled keys are examples only. Verify every key and replace them before scanning.")
+mode = st.radio("Choose dashboard",
+                ["Intraday", "Swing", "Options", "Long-Term Investing"], horizontal=True)
 
-def fetch_daily_candles(instrument_key: str, access_token: str) -> pd.DataFrame:
-    to_date = dt.date.today()
-    from_date = to_date - dt.timedelta(days=260)
-    url = (
-        f"{API_BASE}/v3/historical-candle/"
-        f"{instrument_key}/days/1/{to_date.isoformat()}/{from_date.isoformat()}"
-    )
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-    response = requests.get(url, headers=headers, timeout=25)
+def api_get(path, access_token, params=None):
+    if not access_token:
+        raise ValueError("Enter your Upstox access token in the sidebar.")
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+    response = requests.get(f"{API_BASE}{path}", headers=headers, params=params, timeout=25)
     if response.status_code != 200:
-        raise RuntimeError(f"Upstox API returned HTTP {response.status_code}: {response.text[:250]}")
+        raise RuntimeError(f"Upstox API error {response.status_code}: {response.text[:250]}")
     payload = response.json()
-    candles = payload.get("data", {}).get("candles", [])
+    if payload.get("status") == "error":
+        raise RuntimeError(str(payload)[:250])
+    return payload
+
+def candles_to_df(candles):
     if not candles:
-        raise RuntimeError("No candles returned. Check the instrument key and token.")
+        raise ValueError("No candles returned. Check instrument key, token and market session.")
     df = pd.DataFrame(candles, columns=[
         "timestamp", "open", "high", "low", "close", "volume", "open_interest"
     ])
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["timestamp", "close"]).sort_values("timestamp").reset_index(drop=True)
+    return df.dropna(subset=["timestamp", "open", "high", "low", "close"]).sort_values("timestamp").reset_index(drop=True)
 
-    # Do not use today's possibly incomplete daily candle for a signal.
-    today = pd.Timestamp(dt.date.today())
-    df = df[df["timestamp"].dt.date < today.date()].copy()
-    return df
+def fetch_daily(key, access_token):
+    end = dt.date.today()
+    start = end - dt.timedelta(days=260)
+    payload = api_get(
+        f"/v3/historical-candle/{quote(key, safe='')}/days/1/{end.isoformat()}/{start.isoformat()}",
+        access_token
+    )
+    df = candles_to_df(payload.get("data", {}).get("candles", []))
+    return df[df["timestamp"].dt.date < end].copy()
 
-def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+def fetch_intraday(key, access_token, interval):
+    payload = api_get(
+        f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/{interval}",
+        access_token
+    )
+    df = candles_to_df(payload.get("data", {}).get("candles", []))
+    return df.iloc[:-1].copy() if len(df) > 1 else df
 
-    delta = df["close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, math.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-    df["rsi"] = df["rsi"].fillna(100)
+def indicators(df):
+    x = df.copy()
+    c = x["close"]
+    x["ema9"] = c.ewm(span=9, adjust=False).mean()
+    x["ema20"] = c.ewm(span=20, adjust=False).mean()
+    x["ema50"] = c.ewm(span=50, adjust=False).mean()
+    delta = c.diff()
+    ag = delta.clip(lower=0).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    al = (-delta.clip(upper=0)).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    rs = ag / al.replace(0, math.nan)
+    x["rsi"] = (100 - 100 / (1 + rs)).fillna(50)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    x["macd"] = macd
+    x["macd_signal"] = macd.ewm(span=9, adjust=False).mean()
+    prev = c.shift(1)
+    tr = pd.concat([x["high"] - x["low"], (x["high"] - prev).abs(),
+                    (x["low"] - prev).abs()], axis=1).max(axis=1)
+    x["atr14"] = tr.rolling(14).mean()
+    x["vol_avg20"] = x["volume"].rolling(20).mean()
+    return x
 
-    ema12 = df["close"].ewm(span=12, adjust=False).mean()
-    ema26 = df["close"].ewm(span=26, adjust=False).mean()
-    df["macd"] = ema12 - ema26
-    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
+def make_plan(df, side, capital, risk_pct):
+    last = indicators(df).iloc[-1]
+    price = float(last["close"])
+    atr = float(last["atr14"]) if pd.notna(last["atr14"]) else math.nan
+    if not math.isfinite(atr) or atr <= 0:
+        raise ValueError("Not enough valid ATR data.")
+    distance = 1.5 * atr
+    stop, target = ((price - distance, price + 2 * distance) if side == "BUY"
+                    else (price + distance, price - 2 * distance))
+    budget = capital * risk_pct / 100
+    qty = max(0, min(math.floor(budget / distance), math.floor(capital / price)))
+    return price, stop, target, qty
 
-    prev_close = df["close"].shift(1)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - prev_close).abs(),
-        (df["low"] - prev_close).abs()
-    ], axis=1).max(axis=1)
-    df["atr14"] = tr.rolling(14).mean()
-    df["vol_avg20"] = df["volume"].rolling(20).mean()
-    return df
-
-def evaluate(df: pd.DataFrame, capital: float, risk_pct: float):
-    if len(df) < 60:
-        raise RuntimeError("Need at least 60 completed daily candles.")
-    d = add_indicators(df).iloc[-1]
-    close = float(d["close"])
-    atr = float(d["atr14"]) if pd.notna(d["atr14"]) else math.nan
-    checks = {
-        "Close above EMA20": close > float(d["ema20"]),
-        "EMA20 above EMA50": float(d["ema20"]) > float(d["ema50"]),
-        "RSI between 50 and 65": 50 <= float(d["rsi"]) <= 65,
-        "MACD above signal": float(d["macd"]) > float(d["macd_signal"]),
-        "Volume above 20-day average": (
-            pd.notna(d["vol_avg20"]) and float(d["volume"]) > float(d["vol_avg20"])
-        ),
-    }
-    # Conservative stop: 1.5 ATR below close. This is a planning estimate, not a guarantee.
-    stop = close - 1.5 * atr if pd.notna(atr) else math.nan
-    risk_per_share = close - stop if pd.notna(stop) else math.nan
-    risk_budget = capital * (risk_pct / 100.0)
-    qty_by_risk = math.floor(risk_budget / risk_per_share) if risk_per_share and risk_per_share > 0 else 0
-    qty_by_capital = math.floor(capital / close) if close > 0 else 0
-    qty = max(0, min(qty_by_risk, qty_by_capital))
-    target = close + (2 * risk_per_share) if pd.notna(risk_per_share) else math.nan
-    passed = sum(checks.values())
-    signal = "BUY WATCH" if passed == len(checks) and qty >= 1 else "NO TRADE"
-    return {
-        "signal": signal, "close": close, "stop": stop, "target": target,
-        "qty": qty, "risk_budget": risk_budget,
-        "rsi": float(d["rsi"]), "ema20": float(d["ema20"]),
-        "ema50": float(d["ema50"]), "passed": passed,
-        "checks": checks, "date": d["timestamp"].date().isoformat()
-    }
-
-if st.button("🔎 Scan stocks", type="primary", use_container_width=True):
-    keys = [x.strip() for x in keys_text.splitlines() if x.strip()]
-    keys = list(dict.fromkeys(keys))[:int(max_symbols)]
-    if not token:
-        st.error("Enter your Upstox access token in the sidebar.")
-    elif not keys:
-        st.error("Add at least one NSE instrument key.")
-    else:
+def stock_scanner(intraday):
+    st.info("Intraday: latest potentially incomplete candle is excluded." if intraday
+            else "Swing: today's potentially incomplete daily candle is excluded.")
+    keys_text = st.text_area(
+        "NSE instrument keys — one per line",
+        "NSE_EQ|INE009A01021\nNSE_EQ|INE002A01018",
+        height=100, key="intraday_keys" if intraday else "swing_keys",
+        help="Sample keys only. Verify each key against Upstox's official instruments file."
+    )
+    interval = st.selectbox("Candle interval (minutes)", [1, 3, 5, 15, 30], index=2) if intraday else None
+    if st.button("🔎 Scan stocks", type="primary", use_container_width=True,
+                 key="intraday_scan" if intraday else "swing_scan"):
+        keys = list(dict.fromkeys(k.strip() for k in keys_text.splitlines() if k.strip()))[:30]
+        if not token:
+            st.error("Enter your Upstox access token in the sidebar.")
+            return
+        if not keys:
+            st.error("Add at least one instrument key.")
+            return
         results = []
         progress = st.progress(0)
         for i, key in enumerate(keys):
             try:
-                raw = fetch_daily_candles(key, token)
-                result = evaluate(raw, capital, risk_pct)
-                results.append({
-                    "Instrument key": key,
-                    "Signal": result["signal"],
-                    "Last completed date": result["date"],
-                    "Close (₹)": round(result["close"], 2),
-                    "Stop estimate (₹)": round(result["stop"], 2) if pd.notna(result["stop"]) else None,
-                    "Target estimate (₹)": round(result["target"], 2) if pd.notna(result["target"]) else None,
-                    "Qty by risk & capital": result["qty"],
-                    "RSI": round(result["rsi"], 1),
-                    "Checks passed": f'{result["passed"]}/5',
-                })
+                df = fetch_intraday(key, token, interval) if intraday else fetch_daily(key, token)
+                if len(df) < 60:
+                    raise ValueError(f"Only {len(df)} candles returned; at least 60 are required.")
+                x = indicators(df)
+                last = x.iloc[-1]
+                if intraday:
+                    buy = last["ema9"] > last["ema20"] and last["rsi"] >= 52 and last["macd"] > last["macd_signal"]
+                    sell = last["ema9"] < last["ema20"] and last["rsi"] <= 48 and last["macd"] < last["macd_signal"]
+                else:
+                    buy = (last["close"] > last["ema20"] > last["ema50"]
+                           and 50 <= last["rsi"] <= 65
+                           and last["macd"] > last["macd_signal"]
+                           and pd.notna(last["vol_avg20"]) and last["volume"] > last["vol_avg20"])
+                    sell = False
+                signal = "BUY WATCH" if buy else ("SELL WATCH" if sell else "NO TRADE")
+                row = {"Instrument": key, "Signal": signal, "Last candle": str(last["timestamp"]),
+                       "Close (₹)": round(float(last["close"]), 2), "RSI": round(float(last["rsi"]), 1)}
+                if buy or sell:
+                    price, stop, target, qty = make_plan(df, "BUY" if buy else "SELL", capital, risk_pct)
+                    row.update({"Stop estimate (₹)": round(stop, 2),
+                                "Target estimate (₹)": round(target, 2), "Qty estimate": qty})
+                results.append(row)
             except Exception as exc:
-                results.append({"Instrument key": key, "Signal": "DATA ERROR", "Details": str(exc)})
+                results.append({"Instrument": key, "Signal": "DATA ERROR", "Details": str(exc)})
             progress.progress((i + 1) / len(keys))
-        st.session_state["scan_results"] = results
+        out = pd.DataFrame(results)
+        st.dataframe(out, use_container_width=True, hide_index=True)
+        st.download_button("Download scan CSV", out.to_csv(index=False).encode("utf-8"),
+                           "upstox_scan.csv", "text/csv")
+        st.warning("Research alerts only. Estimates are not live execution prices; stops can slip.")
 
-if "scan_results" in st.session_state:
-    st.subheader("Scan results")
-    out = pd.DataFrame(st.session_state["scan_results"])
-    st.dataframe(out, use_container_width=True, hide_index=True)
-    st.download_button(
-        "Download results CSV",
-        data=out.to_csv(index=False).encode("utf-8"),
-        file_name="upstox_ai_signals.csv",
-        mime="text/csv"
-    )
-    st.warning(
-        "Signals are rule-based research alerts, not personalized investment advice. "
-        "Prices may move sharply; stops can slip or fail to execute. Check liquidity, "
-        "corporate actions, charges and the live quote before making any decision."
-    )
+if mode == "Intraday":
+    st.subheader("⚡ Intraday Stock Scanner")
+    st.write("Rule-based 1/3/5/15/30-minute NSE cash-equity alerts.")
+    stock_scanner(True)
 
-with st.expander("What the rules mean"):
-    st.markdown("""
-    - **Trend:** closing price above EMA20 and EMA20 above EMA50.
-    - **Momentum:** RSI between 50 and 65 and MACD above its signal line.
-    - **Volume:** latest completed daily volume above its 20-session average.
-    - **Risk plan:** stop estimate is 1.5 × ATR(14) below the latest close; target estimate is 2R.
-    - **Quantity:** the smaller of the risk-budget quantity and the quantity affordable with the entered capital.
+elif mode == "Swing":
+    st.subheader("📊 Swing Trading Scanner")
+    st.write("Daily trend, momentum and volume checks for NSE cash equities.")
+    stock_scanner(False)
 
-    All five checks must pass to show **BUY WATCH**. Otherwise the app shows **NO TRADE**.
-    This simple strategy is experimental and must be backtested and paper-traded before risking money.
-    """)
-st.caption("This prototype only reads historical market candles. It cannot place, modify or cancel orders.")
+elif mode == "Options":
+    st.subheader("🧭 Options Contract Explorer")
+    st.warning("High risk. This section lists contracts only; it does not give CALL/PUT buy signals or verified live premiums.")
+    underlying = st.selectbox("Underlying index", ["NIFTY", "BANKNIFTY"])
+    underlying_key = "NSE_INDEX|Nifty 50" if underlying == "NIFTY" else "NSE_INDEX|Nifty Bank"
+    expiry = st.selectbox("Expiry", ["current_week", "next_week", "current_month", "next_month"])
+    if st.button("Fetch option contracts", type="primary"):
+        try:
+            payload = api_get("/v2/option/contract", token,
+                              {"instrument_key": underlying_key, "expiry_date": expiry})
+            contracts = payload.get("data", [])
+            if contracts:
+                frame = pd.DataFrame(contracts)
+                cols = [c for c in ["trading_symbol", "expiry", "instrument_type",
+                                    "strike_price", "lot_size", "instrument_key"] if c in frame]
+                st.dataframe(frame[cols], use_container_width=True, hide_index=True)
+            else:
+                st.info("No contracts returned for this expiry.")
+        except Exception as exc:
+            st.error(str(exc))
+
+else:
+    st.subheader("🪴 Long-Term Investing Research")
+    st.write("Manual research worksheet — not a live rating or personalized investment recommendation.")
+    symbol = st.text_input("Company / NSE symbol", placeholder="Example: INFY")
+    a, b = st.columns(2)
+    with a:
+        revenue = st.number_input("Revenue growth (%)", value=0.0, step=1.0)
+        profit = st.number_input("Profit growth (%)", value=0.0, step=1.0)
+        roe = st.number_input("ROE (%)", value=0.0, step=1.0)
+    with b:
+        debt = st.number_input("Debt / Equity", value=0.0, step=0.1)
+        pe = st.number_input("P/E ratio", value=0.0, step=1.0)
+        horizon = st.selectbox("Research horizon", ["3–5 years", "5–10 years", "10+ years"])
+    notes = st.text_area("Business quality, risks, valuation notes and sources")
+    if st.button("Show research summary"):
+        if not symbol.strip():
+            st.error("Enter a company or NSE symbol.")
+        else:
+            st.write({"Company": symbol.upper(), "Revenue growth %": revenue,
+                      "Profit growth %": profit, "ROE %": roe, "Debt/Equity": debt,
+                      "P/E": pe, "Horizon": horizon, "Notes": notes})
+            st.info("Figures are user-entered and are not saved permanently. Verify company filings.")
+
+st.divider()
+st.caption("No orders are placed, modified or cancelled. No guaranteed returns. Verify all data and instrument keys. Paper trade first.")
