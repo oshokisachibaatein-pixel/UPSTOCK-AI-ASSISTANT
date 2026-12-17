@@ -1,7 +1,6 @@
-
 streamlit
+streamlit-autorefresh
 pandas
 numpy
 requests
 plotly
-streamlit-autorefresh
