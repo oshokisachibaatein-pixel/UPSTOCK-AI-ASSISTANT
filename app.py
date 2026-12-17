@@ -6,9 +6,10 @@ import requests
 import plotly.graph_objects as go
 from urllib.parse import quote
 from datetime import datetime
+from streamlit_autorefresh import st_autorefresh
 
 # ==========================================
-# UPSTOX STOCK MARKET ANALYSIS ASSISTANT
+# UPSTOX AI TRADING ASSISTANT
 # SIGNALS ONLY - NO AUTOMATIC ORDERS
 # ==========================================
 
@@ -33,7 +34,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("📈 UPSTOX AI TRADING ASSISTANT")
-st.caption("Market Analysis | Intraday | Delivery | Risk Management")
+st.caption("Market Analysis | Intraday | Technical Indicators | Risk Management")
 
 # ==========================================
 # SESSION STATE
@@ -42,7 +43,9 @@ st.caption("Market Analysis | Intraday | Delivery | Risk Management")
 defaults = {
     "analysis_df": None,
     "analysis_result": None,
-    "journal": []
+    "analysis_stock": "",
+    "journal": [],
+    "last_error": None
 }
 
 for key, value in defaults.items():
@@ -58,7 +61,7 @@ st.sidebar.header("⚙️ Trading Settings")
 token = st.sidebar.text_input(
     "Upstox Access Token",
     type="password"
-)
+).strip()
 
 stock_name = st.sidebar.text_input(
     "Stock Name",
@@ -92,9 +95,24 @@ risk_percent = st.sidebar.slider(
     step=0.25
 )
 
+auto_refresh = st.sidebar.checkbox(
+    "🔄 Auto Refresh Every 5 Seconds",
+    value=True
+)
+
+if auto_refresh:
+    refresh_count = st_autorefresh(
+        interval=5000,
+        limit=None,
+        key="market_refresh"
+    )
+    st.sidebar.success("Auto Refresh: ON")
+else:
+    st.sidebar.warning("Auto Refresh: OFF")
+
 st.sidebar.info(
-    "यह ऐप Analysis और Signals देगा। "
-    "कोई वास्तविक Order अपने आप नहीं भेजेगा।"
+    "यह ऐप केवल Analysis और Signals देता है। "
+    "कोई वास्तविक Order अपने आप नहीं भेजता।"
 )
 
 # ==========================================
@@ -141,13 +159,8 @@ def get_candles(access_token, key, interval):
     df = pd.DataFrame(
         candles,
         columns=[
-            "time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "oi"
+            "time", "open", "high", "low",
+            "close", "volume", "oi"
         ]
     )
 
@@ -203,9 +216,7 @@ def calculate_indicators(df):
         df["high"] + df["low"] + df["close"]
     ) / 3
 
-    price_volume = (
-        typical_price * df["volume"]
-    )
+    price_volume = typical_price * df["volume"]
 
     cumulative_pv = price_volume.groupby(
         df["session_date"]
@@ -255,7 +266,7 @@ def calculate_indicators(df):
 
     df["RSI"] = df["RSI"].fillna(50)
 
-    # TRUE RANGE
+    # TRUE RANGE AND ATR
 
     previous_close = df["close"].shift(1)
 
@@ -267,8 +278,6 @@ def calculate_indicators(df):
         ],
         axis=1
     ).max(axis=1)
-
-    # ATR
 
     df["ATR"] = tr.ewm(
         alpha=1/14,
@@ -284,8 +293,7 @@ def calculate_indicators(df):
     plus_dm = pd.Series(
         np.where(
             (up_move > down_move) & (up_move > 0),
-            up_move,
-            0
+            up_move, 0
         ),
         index=df.index
     )
@@ -293,8 +301,7 @@ def calculate_indicators(df):
     minus_dm = pd.Series(
         np.where(
             (down_move > up_move) & (down_move > 0),
-            down_move,
-            0
+            down_move, 0
         ),
         index=df.index
     )
@@ -342,15 +349,21 @@ def calculate_indicators(df):
         min_periods=14
     ).mean().fillna(0)
 
-    # VOLUME AVERAGE
+    # VOLUME
 
     df["VOL_AVG"] = df["volume"].rolling(
         20,
         min_periods=5
     ).mean()
 
+    df["PREV_VOLUME"] = df["volume"].shift(1)
+
+    df["VOL_CHANGE_PCT"] = (
+        (df["volume"] - df["PREV_VOLUME"])
+        / df["PREV_VOLUME"].replace(0, np.nan)
+    ) * 100
+
     # SUPPORT / RESISTANCE
-    # Previous candles only
 
     df["SUPPORT"] = df["low"].shift(1).rolling(
         20,
@@ -362,6 +375,172 @@ def calculate_indicators(df):
         min_periods=5
     ).max()
 
+    # ======================================
+    # SUPERTREND
+    # ======================================
+
+    multiplier = 3.0
+
+    hl2 = (df["high"] + df["low"]) / 2
+
+    basic_upper = hl2 + multiplier * df["ATR"]
+    basic_lower = hl2 - multiplier * df["ATR"]
+
+    final_upper = basic_upper.copy()
+    final_lower = basic_lower.copy()
+
+    supertrend = pd.Series(
+        index=df.index,
+        dtype=float
+    )
+
+    trend = pd.Series(
+        index=df.index,
+        dtype=object
+    )
+
+    for i in range(len(df)):
+
+        if i == 0 or pd.isna(df["ATR"].iloc[i]):
+            trend.iloc[i] = "SIDEWAYS"
+            supertrend.iloc[i] = np.nan
+            continue
+
+        if (
+            basic_upper.iloc[i] < final_upper.iloc[i-1]
+            or df["close"].iloc[i-1] > final_upper.iloc[i-1]
+        ):
+            final_upper.iloc[i] = basic_upper.iloc[i]
+        else:
+            final_upper.iloc[i] = final_upper.iloc[i-1]
+
+        if (
+            basic_lower.iloc[i] > final_lower.iloc[i-1]
+            or df["close"].iloc[i-1] < final_lower.iloc[i-1]
+        ):
+            final_lower.iloc[i] = basic_lower.iloc[i]
+        else:
+            final_lower.iloc[i] = final_lower.iloc[i-1]
+
+        previous_trend = trend.iloc[i-1]
+
+        if previous_trend == "SIDEWAYS":
+            current_trend = (
+                "BULLISH"
+                if df["close"].iloc[i] >= hl2.iloc[i]
+                else "BEARISH"
+            )
+
+        elif previous_trend == "BULLISH":
+            current_trend = (
+                "BEARISH"
+                if df["close"].iloc[i] < final_lower.iloc[i]
+                else "BULLISH"
+            )
+
+        else:
+            current_trend = (
+                "BULLISH"
+                if df["close"].iloc[i] > final_upper.iloc[i]
+                else "BEARISH"
+            )
+
+        trend.iloc[i] = current_trend
+
+        supertrend.iloc[i] = (
+            final_lower.iloc[i]
+            if current_trend == "BULLISH"
+            else final_upper.iloc[i]
+        )
+
+    df["SUPERTREND"] = supertrend
+    df["ST_TREND"] = trend
+
+    # ======================================
+    # EMA CROSSOVER
+    # ======================================
+
+    df["EMA_CROSS"] = "NO CROSS"
+
+    bullish_cross = (
+        (df["EMA_9"].shift(1) <= df["EMA_20"].shift(1))
+        & (df["EMA_9"] > df["EMA_20"])
+    )
+
+    bearish_cross = (
+        (df["EMA_9"].shift(1) >= df["EMA_20"].shift(1))
+        & (df["EMA_9"] < df["EMA_20"])
+    )
+
+    df.loc[bullish_cross, "EMA_CROSS"] = "BULLISH CROSS"
+    df.loc[bearish_cross, "EMA_CROSS"] = "BEARISH CROSS"
+
+    # ======================================
+    # CANDLE PATTERN
+    # ======================================
+
+    patterns = []
+
+    for i in range(len(df)):
+
+        o = df["open"].iloc[i]
+        h = df["high"].iloc[i]
+        l = df["low"].iloc[i]
+        c = df["close"].iloc[i]
+
+        body = abs(c - o)
+        candle_range = max(h - l, 0.000001)
+
+        upper_wick = h - max(o, c)
+        lower_wick = min(o, c) - l
+
+        pattern = "Normal Candle"
+
+        if body <= candle_range * 0.10:
+            pattern = "Doji"
+
+        elif (
+            lower_wick >= body * 2
+            and upper_wick <= body
+            and c >= o
+        ):
+            pattern = "Hammer"
+
+        elif (
+            upper_wick >= body * 2
+            and lower_wick <= body
+        ):
+            pattern = "Shooting Star"
+
+        if i > 0:
+
+            po = df["open"].iloc[i-1]
+            pc = df["close"].iloc[i-1]
+
+            bullish_engulfing = (
+                pc < po
+                and c > o
+                and o <= pc
+                and c >= po
+            )
+
+            bearish_engulfing = (
+                pc > po
+                and c < o
+                and o >= pc
+                and c <= po
+            )
+
+            if bullish_engulfing:
+                pattern = "Bullish Engulfing"
+
+            elif bearish_engulfing:
+                pattern = "Bearish Engulfing"
+
+        patterns.append(pattern)
+
+    df["CANDLE_PATTERN"] = patterns
+
     return df
 
 
@@ -371,25 +550,23 @@ def calculate_indicators(df):
 
 def generate_signal(df):
 
-    # Use previous candle to reduce incomplete-candle signals
-    last = df.iloc[-2]
+    # Previous candle: avoid using incomplete candle
 
-    values = [
-        last["close"],
-        last["EMA_9"],
-        last["EMA_20"],
-        last["VWAP"],
-        last["RSI"],
-        last["ADX"],
-        last["ATR"],
-        last["PLUS_DI"],
-        last["MINUS_DI"]
+    last = df.iloc[-2]
+    previous = df.iloc[-3]
+
+    required = [
+        "close", "EMA_9", "EMA_20", "VWAP",
+        "RSI", "ADX", "ATR", "PLUS_DI",
+        "MINUS_DI", "SUPERTREND"
     ]
+
+    values = [last[x] for x in required]
 
     if not np.isfinite(values).all():
         raise ValueError(
             "Indicators तैयार नहीं हैं। "
-            "और Market Candles की जरूरत है।"
+            "अधिक Candles की जरूरत है।"
         )
 
     price = float(last["close"])
@@ -399,13 +576,16 @@ def generate_signal(df):
     rsi = float(last["RSI"])
     adx = float(last["ADX"])
     atr = float(last["ATR"])
-
     plus_di = float(last["PLUS_DI"])
     minus_di = float(last["MINUS_DI"])
 
+    volume = float(last["volume"])
+    avg_volume = last["VOL_AVG"]
+    previous_volume = last["PREV_VOLUME"]
+
     volume_ok = (
-        pd.notna(last["VOL_AVG"])
-        and last["volume"] > last["VOL_AVG"]
+        pd.notna(avg_volume)
+        and volume > avg_volume
     )
 
     bullish = (
@@ -415,6 +595,7 @@ def generate_signal(df):
         and rsi > 50
         and adx >= 20
         and volume_ok
+        and last["ST_TREND"] == "BULLISH"
     )
 
     bearish = (
@@ -424,6 +605,7 @@ def generate_signal(df):
         and rsi < 50
         and adx >= 20
         and volume_ok
+        and last["ST_TREND"] == "BEARISH"
     )
 
     if bullish:
@@ -447,6 +629,12 @@ def generate_signal(df):
         sl = None
         target = None
 
+    volume_change = (
+        ((volume - previous_volume) / previous_volume * 100)
+        if pd.notna(previous_volume) and previous_volume > 0
+        else np.nan
+    )
+
     return {
         "signal": signal,
         "entry": entry,
@@ -462,63 +650,64 @@ def generate_signal(df):
         "atr": atr,
         "support": last["SUPPORT"],
         "resistance": last["RESISTANCE"],
+        "supertrend": last["SUPERTREND"],
+        "st_trend": last["ST_TREND"],
+        "ema_cross": last["EMA_CROSS"],
+        "pattern": last["CANDLE_PATTERN"],
+        "volume": volume,
+        "avg_volume": avg_volume,
+        "previous_volume": previous_volume,
+        "volume_change": volume_change,
         "signal_time": last["time"]
     }
 
 
 # ==========================================
-# ANALYSIS SECTION
+# AUTOMATIC ANALYSIS
 # ==========================================
 
 st.header("📊 STOCK MARKET ANALYSIS")
 
-if st.button(
-    "🔍 ANALYZE STOCK",
-    type="primary",
-    use_container_width=True
-):
+if token and instrument_key:
 
-    if not token:
-        st.error("Upstox Access Token डालें।")
+    try:
 
-    elif not instrument_key:
-        st.error("Instrument Key डालें।")
+        with st.spinner("Market Data Update हो रहा है..."):
 
-    else:
+            raw_df = get_candles(
+                token,
+                instrument_key,
+                timeframe
+            )
 
-        try:
-
-            with st.spinner("Market Analysis हो रहा है..."):
-
-                raw_df = get_candles(
-                    token,
-                    instrument_key,
-                    timeframe
+            if len(raw_df) < 35:
+                raise ValueError(
+                    "कम से कम 35 candles चाहिए।"
                 )
 
-                if len(raw_df) < 35:
-                    raise ValueError(
-                        "कम से कम 35 candles चाहिए।"
-                    )
+            indicator_df = calculate_indicators(raw_df)
 
-                indicator_df = calculate_indicators(
-                    raw_df
-                )
+            result = generate_signal(indicator_df)
 
-                result = generate_signal(
-                    indicator_df
-                )
+            st.session_state.analysis_df = indicator_df
+            st.session_state.analysis_result = result
+            st.session_state.analysis_stock = stock_name
+            st.session_state.last_error = None
 
-                st.session_state.analysis_df = indicator_df
-                st.session_state.analysis_result = result
-                st.session_state.analysis_stock = stock_name
+    except Exception as e:
 
-            st.success("Analysis Complete")
+        st.session_state.last_error = str(e)
 
-        except Exception as e:
+if st.session_state.last_error:
+    st.error(
+        f"Market Data Error: {st.session_state.last_error}"
+    )
 
-            st.error(f"Analysis Error: {e}")
+if not token:
+    st.info("Sidebar में Upstox Access Token डालें।")
 
+elif not instrument_key:
+    st.info("Instrument Key डालें।")
 
 # ==========================================
 # DISPLAY RESULTS
@@ -536,40 +725,33 @@ if st.session_state.analysis_result is not None:
     )
 
     st.caption(
-        f"Signal Candle: {r['signal_time']}"
+        f"Signal Candle: {r['signal_time']} | "
+        f"Last Refresh: {datetime.now().strftime('%H:%M:%S')}"
     )
 
     if r["signal"] == "BUY":
-
         st.success("🟢 BUY SETUP")
 
     elif r["signal"] == "SELL":
-
         st.error("🔴 BEARISH / SELL SETUP")
 
     else:
-
         st.warning("🟡 NO TRADE - WAIT")
 
     # ENTRY / SL / TARGET
 
     a, b, c = st.columns(3)
 
-    a.metric(
-        "Entry",
-        f"₹{r['entry']:.2f}"
-    )
+    a.metric("Entry", f"₹{r['entry']:.2f}")
 
     b.metric(
         "Stop Loss",
-        f"₹{r['sl']:.2f}"
-        if r["sl"] is not None else "—"
+        f"₹{r['sl']:.2f}" if r["sl"] is not None else "—"
     )
 
     c.metric(
         "Target",
-        f"₹{r['target']:.2f}"
-        if r["target"] is not None else "—"
+        f"₹{r['target']:.2f}" if r["target"] is not None else "—"
     )
 
     # EMA / VWAP / RSI
@@ -588,6 +770,70 @@ if st.session_state.analysis_result is not None:
     a.metric("ADX", f"{r['adx']:.1f}")
     b.metric("+DI", f"{r['plus_di']:.1f}")
     c.metric("-DI", f"{r['minus_di']:.1f}")
+
+    # SUPERTREND / EMA CROSS
+
+    a, b = st.columns(2)
+
+    a.metric(
+        "Supertrend",
+        r["st_trend"]
+    )
+
+    b.metric(
+        "EMA Crossover",
+        r["ema_cross"]
+    )
+
+    st.caption(
+        f"Supertrend Level: ₹{r['supertrend']:.2f}"
+    )
+
+    # CANDLE PATTERN
+
+    st.subheader("🕯️ CANDLE PATTERN")
+
+    st.info(
+        f"Current Closed Candle Pattern: {r['pattern']}"
+    )
+
+    # VOLUME COMPARISON
+
+    st.subheader("📊 VOLUME COMPARISON")
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Latest Closed Volume",
+        f"{r['volume']:,.0f}"
+    )
+
+    b.metric(
+        "Previous Candle Volume",
+        f"{r['previous_volume']:,.0f}"
+        if pd.notna(r["previous_volume"]) else "—"
+    )
+
+    c.metric(
+        "20 Candle Average",
+        f"{r['avg_volume']:,.0f}"
+        if pd.notna(r["avg_volume"]) else "—"
+    )
+
+    if pd.notna(r["volume_change"]):
+
+        st.metric(
+            "Volume vs Previous Candle",
+            f"{r['volume_change']:+.1f}%",
+            delta=f"{r['volume_change']:+.1f}%"
+        )
+
+    if pd.notna(r["avg_volume"]):
+
+        if r["volume"] > r["avg_volume"]:
+            st.success("Volume Average से ज्यादा है।")
+        else:
+            st.warning("Volume Average से कम है।")
 
     # SUPPORT / RESISTANCE
 
@@ -618,9 +864,7 @@ if st.session_state.analysis_result is not None:
             r["entry"] - r["sl"]
         )
 
-        risk_amount = (
-            capital * risk_percent / 100
-        )
+        risk_amount = capital * risk_percent / 100
 
         risk_quantity = (
             int(risk_amount / risk_per_share)
@@ -639,24 +883,16 @@ if st.session_state.analysis_result is not None:
 
         a, b, c = st.columns(3)
 
-        a.metric(
-            "Risk Budget",
-            f"₹{risk_amount:.2f}"
-        )
-
-        b.metric(
-            "Estimated Quantity",
-            safe_quantity
-        )
-
+        a.metric("Risk Budget", f"₹{risk_amount:.2f}")
+        b.metric("Estimated Quantity", safe_quantity)
         c.metric(
             "Estimated Value",
             f"₹{safe_quantity * r['entry']:.2f}"
         )
 
         st.caption(
-            "यह अनुमान है। Brokerage, taxes, slippage, "
-            "margin और actual execution शामिल नहीं हैं।"
+            "अनुमान में Brokerage, taxes, slippage और "
+            "actual execution शामिल नहीं हैं।"
         )
 
     else:
@@ -691,150 +927,4 @@ if st.session_state.analysis_result is not None:
             y=df["EMA_9"],
             name="EMA 9"
         )
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=df["time"],
-            y=df["EMA_20"],
-            name="EMA 20"
-        )
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=df["time"],
-            y=df["VWAP"],
-            name="VWAP"
-        )
-    )
-
-    fig.update_layout(
-        template="plotly_dark",
-        height=500,
-        xaxis_rangeslider_visible=False
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-    # ======================================
-    # VOLUME CHART
-    # ======================================
-
-    st.subheader("📊 VOLUME ANALYSIS")
-
-    st.bar_chart(
-        df.set_index("time")[
-            ["volume", "VOL_AVG"]
-        ]
-    )
-
-    # ======================================
-    # EXPLANATION
-    # ======================================
-
-    st.divider()
-    st.subheader("🤖 SIGNAL EXPLANATION")
-
-    if r["signal"] == "BUY":
-
-        st.success(
-            "EMA 9, EMA 20 से ऊपर है। Price VWAP के ऊपर है। "
-            "+DI, -DI से ऊपर है और RSI 50 से अधिक है। "
-            "ADX और Volume की शर्तें भी पूरी हुई हैं।"
-        )
-
-    elif r["signal"] == "SELL":
-
-        st.error(
-            "EMA 9, EMA 20 से नीचे है। Price VWAP के नीचे है। "
-            "-DI, +DI से ऊपर है और RSI 50 से कम है। "
-            "ADX और Volume की शर्तें भी पूरी हुई हैं।"
-        )
-
-    else:
-
-        st.warning(
-            "सभी Technical Confirmations नहीं मिले। "
-            "अभी जल्दबाजी में Trade न करें।"
-        )
-
-    st.info(
-        "BUY और SELL केवल Technical Signals हैं। "
-        "SELL Signal अपने आप Short Selling की अनुमति नहीं देता। "
-        "Holdings और Product Rules अलग से जाँचें।"
-    )
-
-    # ======================================
-    # SAVE ANALYSIS
-    # ======================================
-
-    if st.button("💾 SAVE ANALYSIS"):
-
-        st.session_state.journal.append({
-            "Date": datetime.now().strftime(
-                "%d-%m-%Y %H:%M"
-            ),
-            "Stock": st.session_state.analysis_stock,
-            "Signal": r["signal"],
-            "Entry": r["entry"],
-            "Stop Loss": r["sl"],
-            "Target": r["target"],
-            "RSI": r["rsi"],
-            "ADX": r["adx"]
-        })
-
-        st.success("Analysis Journal में Save हो गया।")
-
-
-# ==========================================
-# TRADING JOURNAL
-# ==========================================
-
-st.divider()
-st.header("📒 TRADING JOURNAL")
-
-if st.session_state.journal:
-
-    journal_df = pd.DataFrame(
-        st.session_state.journal
-    )
-
-    st.dataframe(
-        journal_df,
-        use_container_width=True
-    )
-
-    st.download_button(
-        "⬇️ DOWNLOAD JOURNAL CSV",
-        data=journal_df.to_csv(index=False),
-        file_name="upstox_trading_journal.csv",
-        mime="text/csv"
-    )
-
-else:
-
-    st.info(
-        "अभी कोई Analysis Save नहीं हुआ है।"
-    )
-
-
-# ==========================================
-# FOOTER
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "UPSTOX AI TRADING ASSISTANT | "
-    "Technical Analysis Tool"
-)
-
-st.warning(
-    "यह ऐप लाभ की गारंटी नहीं देता। "
-    "सभी Signals को स्वयं Verify करें। "
-    "पहले Paper Trading और Backtesting करें।"
-)
+  
