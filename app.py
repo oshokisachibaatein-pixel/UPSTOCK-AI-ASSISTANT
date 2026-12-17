@@ -1,165 +1,148 @@
 
-import datetime as dt
-import gzip
-import json
-import math
-from urllib.parse import quote
-
-import pandas as pd
-import requests
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
+import pandas as pd
+import numpy as np
+import requests
+import plotly.graph_objects as go
+from urllib.parse import quote
+from datetime import datetime
 
-# ---------------- CONFIG ----------------
-API = "https://api.upstox.com"
-MASTER_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
-
-NIFTY50 = [
-    "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
-    "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
-    "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL",
-    "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO",
-    "HINDALCO", "HINDUNILVR", "ICICIBANK", "INDIGO", "INFY",
-    "ITC", "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LT",
-    "M&M", "MARUTI", "NESTLEIND", "NTPC", "ONGC",
-    "POWERGRID", "RELIANCE", "SBILIFE", "SBIN", "SHRIRAMFIN",
-    "SUNPHARMA", "TATACONSUM", "TATAMOTORS", "TATASTEEL", "TCS",
-    "TECHM", "TITAN", "TRENT", "ULTRACEMCO", "WIPRO"
-]
-
-INDEX_KEYS = {
-    "NIFTY": "NSE_INDEX|Nifty 50",
-    "BANKNIFTY": "NSE_INDEX|Nifty Bank"
-}
+# =========================================
+# UPSTOX AI TRADING ASSISTANT
+# LIVE ANALYSIS + USER CONFIRMED ORDERS
+# =========================================
 
 st.set_page_config(
-    page_title="Upstox AI Trading Assistant",
+    page_title="UPSTOX AI TRADING ASSISTANT",
     page_icon="📈",
     layout="wide"
 )
 
+st.markdown("""
+<style>
+.stApp {
+    background-color: #0b1220;
+    color: white;
+}
+[data-testid="stMetric"] {
+    background: #172338;
+    padding: 12px;
+    border-radius: 12px;
+}
+</style>
+""", unsafe_allow_html=True)
+
 st.title("📈 UPSTOX AI TRADING ASSISTANT")
-st.caption("Nifty 50 Scanner | Intraday | Swing | Options | Paper Signals")
+st.caption("Live Analysis | Intraday | Delivery | Real Orders")
 
-# ---------------- SIDEBAR ----------------
-with st.sidebar:
-    st.header("Account Settings")
+# =========================================
+# SESSION STATE
+# =========================================
 
-    token = st.text_input(
-        "Upstox Access Token",
-        type="password"
-    )
+defaults = {
+    "analysis_df": None,
+    "analysis_result": None,
+    "journal": [],
+    "order_locked": False,
+    "last_order": None
+}
 
-    capital = st.number_input(
-        "Your Capital (₹)",
-        min_value=1000,
-        max_value=1000000,
-        value=10000,
-        step=1000
-    )
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
-    risk_pct = st.number_input(
-        "Risk per trade (%)",
-        min_value=0.1,
-        max_value=1.0,
-        value=0.5,
-        step=0.1
-    )
+# =========================================
+# SIDEBAR
+# =========================================
 
-    auto_refresh = st.checkbox(
-        "Automatic 60-second refresh",
-        value=True
-    )
+st.sidebar.header("⚙️ Trading Settings")
 
-    if auto_refresh:
-        st_autorefresh(
-            interval=60 * 1000,
-            key="market_refresh"
-        )
+token = st.sidebar.text_input(
+    "Upstox Access Token",
+    type="password"
+)
 
-    st.caption("Token ko GitHub par kabhi save mat karna.")
+stock_name = st.sidebar.text_input(
+    "Stock Name",
+    value="SBIN"
+).upper()
 
-# ---------------- API ----------------
-def api_get(path, params=None):
-    if not token:
-        raise ValueError("Sidebar mein Upstox token enter karo.")
+instrument_key = st.sidebar.text_input(
+    "Instrument Key",
+    value="NSE_EQ|INE062A01020"
+)
 
-    headers = {
+timeframe = st.sidebar.selectbox(
+    "Chart Timeframe",
+    ["1", "3", "5", "15", "30"],
+    index=2
+)
+
+capital = st.sidebar.number_input(
+    "Your Trading Capital ₹",
+    min_value=1000,
+    value=5000,
+    step=1000
+)
+
+risk_percent = st.sidebar.slider(
+    "Maximum Planned Risk %",
+    0.25, 2.0, 0.5, 0.25
+)
+
+st.sidebar.info(
+    "AI केवल Analysis करेगा। "
+    "Real Order तुम्हारी पुष्टि के बाद ही भेजा जाएगा।"
+)
+
+# =========================================
+# API HELPERS
+# =========================================
+
+def api_headers(access_token):
+    return {
         "Accept": "application/json",
-        "Authorization": f"Bearer {token}"
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {access_token}"
     }
 
+
+def api_get(url, access_token):
     response = requests.get(
-        API + path,
-        headers=headers,
-        params=params,
-        timeout=30
+        url,
+        headers=api_headers(access_token),
+        timeout=20
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    if data.get("status") == "error":
+        raise RuntimeError(str(data))
+
+    return data
+
+
+# =========================================
+# MARKET CANDLES
+# =========================================
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_candles(access_token, key, interval):
+
+    encoded_key = quote(key, safe="")
+
+    url = (
+        "https://api.upstox.com/v3/"
+        f"historical-candle/intraday/{encoded_key}/"
+        f"minutes/{interval}"
     )
 
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Upstox API Error {response.status_code}: "
-            f"{response.text[:200]}"
-        )
+    data = api_get(url, access_token)
 
-    result = response.json()
+    candles = data.get("data", {}).get("candles", [])
 
-    if result.get("status") == "error":
-        raise RuntimeError(str(result)[:200])
-
-    return result.get("data", {})
-
-
-# ---------------- INSTRUMENT MASTER ----------------
-@st.cache_data(ttl=21600)
-def load_master():
-    response = requests.get(MASTER_URL, timeout=60)
-    response.raise_for_status()
-
-    content = gzip.decompress(response.content)
-    records = json.loads(content.decode("utf-8"))
-
-    return pd.DataFrame(records)
-
-
-def get_nifty_stocks():
-    master = load_master()
-
-    required = {
-        "segment",
-        "instrument_type",
-        "trading_symbol",
-        "instrument_key"
-    }
-
-    if not required.issubset(master.columns):
-        raise ValueError("Upstox instrument master format changed.")
-
-    stocks = master[
-        (master["segment"] == "NSE_EQ") &
-        (master["instrument_type"] == "EQ")
-    ]
-
-    stocks = stocks.drop_duplicates("trading_symbol")
-    stocks = stocks.set_index("trading_symbol")
-
-    found = []
-    missing = []
-
-    for symbol in NIFTY50:
-        if symbol in stocks.index:
-            key = str(stocks.loc[symbol, "instrument_key"])
-            found.append((symbol, key))
-        else:
-            missing.append(symbol)
-
-    return found, missing
-
-
-# ---------------- CANDLE DATA ----------------
-def convert_candles(candles):
     if not candles:
-        raise ValueError("Market candles nahi mile.")
+        raise ValueError("Market candle data नहीं मिला।")
 
     df = pd.DataFrame(
         candles,
@@ -169,565 +152,765 @@ def convert_candles(candles):
         ]
     )
 
-    for col in [
-        "open", "high", "low", "close", "volume"
-    ]:
-        df[col] = pd.to_numeric(
-            df[col], errors="coerce"
-        )
+    df["time"] = pd.to_datetime(df["time"])
 
-    df["time"] = pd.to_datetime(
-        df["time"], errors="coerce"
-    )
-
-    df = df.dropna(
-        subset=["time", "open", "high", "low", "close"]
-    )
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col])
 
     return df.sort_values("time").reset_index(drop=True)
 
 
-def get_candles(key, mode, interval=1):
-    encoded_key = quote(key, safe="")
+# =========================================
+# TECHNICAL INDICATORS
+# =========================================
 
-    if mode == "Intraday":
-        data = api_get(
-            f"/v3/historical-candle/intraday/"
-            f"{encoded_key}/minutes/{interval}"
-        )
-
-        df = convert_candles(data.get("candles", []))
-
-        # Last candle may still be forming
-        if len(df) > 1:
-            df = df.iloc[:-1].copy()
-
-        return df
-
-    today = dt.date.today()
-    start = today - dt.timedelta(days=260)
-
-    data = api_get(
-        f"/v3/historical-candle/"
-        f"{encoded_key}/days/1/{today}/{start}"
-    )
-
-    df = convert_candles(data.get("candles", []))
-
-    # Exclude today's incomplete daily candle
-    return df[df["time"].dt.date < today].copy()
-
-
-# ---------------- INDICATORS ----------------
 def calculate_indicators(df):
-    x = df.copy()
 
-    close = x["close"]
+    df = df.copy()
 
-    x["EMA9"] = close.ewm(
+    # EMA
+    df["EMA_9"] = df["close"].ewm(
         span=9, adjust=False
     ).mean()
 
-    x["EMA20"] = close.ewm(
+    df["EMA_20"] = df["close"].ewm(
         span=20, adjust=False
     ).mean()
 
-    x["EMA50"] = close.ewm(
-        span=50, adjust=False
-    ).mean()
+    # Session VWAP
+    df["session_date"] = df["time"].dt.date
 
-    delta = close.diff()
+    typical = (
+        df["high"] + df["low"] + df["close"]
+    ) / 3
 
-    gain = delta.clip(lower=0).ewm(
+    pv = typical * df["volume"]
+
+    df["VWAP"] = (
+        pv.groupby(df["session_date"]).cumsum()
+        / df["volume"].groupby(
+            df["session_date"]
+        ).cumsum().replace(0, np.nan)
+    )
+
+    # RSI
+    delta = df["close"].diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
         alpha=1/14,
-        min_periods=14,
-        adjust=False
+        adjust=False,
+        min_periods=14
     ).mean()
 
-    loss = (-delta.clip(upper=0)).ewm(
+    avg_loss = loss.ewm(
         alpha=1/14,
-        min_periods=14,
-        adjust=False
+        adjust=False,
+        min_periods=14
     ).mean()
 
-    rs = gain / loss.replace(0, math.nan)
+    rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    x["RSI"] = (
-        100 - 100 / (1 + rs)
+    df["RSI"] = (
+        100 - (100 / (1 + rs))
     ).fillna(50)
 
-    macd = (
-        close.ewm(span=12, adjust=False).mean()
-        - close.ewm(span=26, adjust=False).mean()
+    # ADX + DI
+    up = df["high"].diff()
+    down = -df["low"].diff()
+
+    plus_dm = pd.Series(
+        np.where(
+            (up > down) & (up > 0),
+            up, 0
+        ), index=df.index
     )
 
-    x["MACD"] = macd
+    minus_dm = pd.Series(
+        np.where(
+            (down > up) & (down > 0),
+            down, 0
+        ), index=df.index
+    )
 
-    x["MACD_SIGNAL"] = macd.ewm(
-        span=9, adjust=False
+    prev_close = df["close"].shift(1)
+
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1/14,
+        adjust=False,
+        min_periods=14
     ).mean()
 
-    previous_close = close.shift(1)
+    plus_smoothed = plus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
 
-    tr = pd.concat(
-        [
-            x["high"] - x["low"],
-            (x["high"] - previous_close).abs(),
-            (x["low"] - previous_close).abs()
-        ],
-        axis=1
-    ).max(axis=1)
+    minus_smoothed = minus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
 
-    x["ATR"] = tr.rolling(14).mean()
+    df["PLUS_DI"] = (
+        100 * plus_smoothed / atr.replace(0, np.nan)
+    ).fillna(0)
 
-    x["AVG_VOLUME"] = x["volume"].rolling(20).mean()
+    df["MINUS_DI"] = (
+        100 * minus_smoothed / atr.replace(0, np.nan)
+    ).fillna(0)
 
-    return x
-
-
-# ---------------- SUPPORT / RESISTANCE ----------------
-def support_resistance(df):
-    previous = df.iloc[-21:-1]
-
-    if previous.empty:
-        raise ValueError("Support resistance data kam hai.")
-
-    support = float(previous["low"].min())
-    resistance = float(previous["high"].max())
-
-    return support, resistance
-
-
-# ---------------- SIGNAL ENGINE ----------------
-def get_signal(df):
-    x = calculate_indicators(df)
-
-    last = x.iloc[-1]
-    previous = x.iloc[-2]
-
-    price = float(last["close"])
-    ema9 = float(last["EMA9"])
-    ema20 = float(last["EMA20"])
-    ema50 = float(last["EMA50"])
-    rsi = float(last["RSI"])
-
-    volume = float(last["volume"])
-
-    avg_volume = (
-        float(last["AVG_VOLUME"])
-        if pd.notna(last["AVG_VOLUME"])
-        else 0
+    dx = (
+        100 * (df["PLUS_DI"] - df["MINUS_DI"]).abs()
+        / (df["PLUS_DI"] + df["MINUS_DI"]).replace(0, np.nan)
     )
 
-    support, resistance = support_resistance(df)
+    df["ADX"] = dx.ewm(
+        alpha=1/14, adjust=False
+    ).mean().fillna(0)
 
-    if ema9 > ema20 > ema50:
-        trend = "BULLISH"
-    elif ema9 < ema20 < ema50:
-        trend = "BEARISH"
-    else:
-        trend = "SIDEWAYS"
+    # ATR
+    df["ATR"] = atr
 
-    volume_ok = avg_volume > 0 and volume > avg_volume
+    # Volume
+    df["VOL_AVG"] = df["volume"].rolling(
+        20, min_periods=5
+    ).mean()
 
-    if (
-        price > ema20
-        and ema9 > ema20
-        and 50 <= rsi <= 70
-        and last["MACD"] > last["MACD_SIGNAL"]
-    ):
-        signal = "BUY WATCH"
-        reason = "EMA bullish + RSI + MACD confirmation"
+    # Support and Resistance
+    df["SUPPORT"] = df["low"].rolling(
+        20, min_periods=5
+    ).min()
 
-    elif (
-        price < ema20
-        and ema9 < ema20
-        and rsi < 48
-        and last["MACD"] < last["MACD_SIGNAL"]
-    ):
-        signal = "SELL / EXIT WATCH"
-        reason = "EMA bearish + RSI + MACD weakness"
+    df["RESISTANCE"] = df["high"].rolling(
+        20, min_periods=5
+    ).max()
+
+    return df
+
+
+# =========================================
+# SIGNAL ENGINE
+# =========================================
+
+def generate_signal(df):
+
+    last = df.iloc[-1]
+
+    price = float(last["close"])
+    ema9 = float(last["EMA_9"])
+    ema20 = float(last["EMA_20"])
+    vwap = float(last["VWAP"])
+    rsi = float(last["RSI"])
+    adx = float(last["ADX"])
+    atr = float(last["ATR"])
+
+    plus_di = float(last["PLUS_DI"])
+    minus_di = float(last["MINUS_DI"])
+
+    volume_ok = (
+        pd.notna(last["VOL_AVG"])
+        and last["volume"] > last["VOL_AVG"]
+    )
+
+    bullish = (
+        ema9 > ema20
+        and price > vwap
+        and plus_di > minus_di
+        and rsi > 50
+        and adx >= 20
+        and volume_ok
+    )
+
+    bearish = (
+        ema9 < ema20
+        and price < vwap
+        and minus_di > plus_di
+        and rsi < 50
+        and adx >= 20
+        and volume_ok
+    )
+
+    if not np.isfinite(atr) or atr <= 0:
+        atr = price * 0.005
+
+    if bullish:
+        signal = "BUY"
+        entry = price
+        sl = entry - 1.5 * atr
+        target = entry + 3 * atr
+
+    elif bearish:
+        signal = "SELL"
+        entry = price
+        sl = entry + 1.5 * atr
+        target = entry - 3 * atr
 
     else:
         signal = "NO TRADE"
-        reason = "Clear trend confirmation nahi hai"
-
-    if signal == "BUY WATCH" and not volume_ok:
-        signal = "WAIT - LOW VOLUME"
-        reason += " | Volume average se kam"
+        entry = price
+        sl = None
+        target = None
 
     return {
-        "price": price,
+        "signal": signal,
+        "entry": entry,
+        "sl": sl,
+        "target": target,
         "ema9": ema9,
         "ema20": ema20,
-        "ema50": ema50,
+        "vwap": vwap,
         "rsi": rsi,
-        "volume": volume,
-        "avg_volume": avg_volume,
-        "trend": trend,
-        "signal": signal,
-        "reason": reason,
-        "support": support,
-        "resistance": resistance,
-        "atr": float(last["ATR"]) if pd.notna(last["ATR"]) else 0,
-        "time": str(last["time"])
+        "adx": adx,
+        "plus_di": plus_di,
+        "minus_di": minus_di,
+        "atr": atr,
+        "support": float(last["SUPPORT"]),
+        "resistance": float(last["RESISTANCE"])
     }
 
 
-def trade_levels(data, side):
-    price = data["price"]
-    atr = data["atr"]
+# =========================================
+# ANALYSIS BUTTON
+# =========================================
 
-    if atr <= 0:
-        return price, 0, 0, 0
+st.header("📊 Stock Analysis")
 
-    distance = 1.5 * atr
+if st.button("🔍 ANALYZE STOCK", type="primary"):
 
-    if side == "BUY":
-        stop = price - distance
-        target = price + (2 * distance)
+    if not token or not instrument_key:
+        st.error("Access Token और Instrument Key जरूरी हैं।")
+
     else:
-        stop = price + distance
-        target = price - (2 * distance)
-
-    risk_amount = capital * risk_pct / 100
-
-    qty_by_risk = math.floor(
-        risk_amount / distance
-    )
-
-    qty_by_capital = math.floor(
-        capital / price
-    )
-
-    quantity = max(
-        0,
-        min(qty_by_risk, qty_by_capital)
-    )
-
-    return price, stop, target, quantity
-
-
-# ---------------- STOCK SCANNER ----------------
-def run_stock_scanner(mode):
-    st.subheader("NIFTY 50 STOCK SCANNER")
-
-    if mode == "Intraday":
-        interval = st.selectbox(
-            "Candle interval",
-            [1, 3, 5, 15, 30],
-            index=0
-        )
-    else:
-        interval = 1
-
-    max_stocks = st.slider(
-        "Kitne stocks scan karne hain?",
-        5, 50, 50, 5
-    )
-
-    if st.button(
-        "SCAN ALL STOCKS",
-        type="primary",
-        use_container_width=True
-    ):
         try:
-            instruments, missing = get_nifty_stocks()
-            instruments = instruments[:max_stocks]
+            with st.spinner("Market Analysis हो रहा है..."):
 
-            st.write(
-                f"Stocks found: {len(instruments)}"
-            )
-
-            if missing:
-                st.caption(
-                    "Master mein nahi mile: "
-                    + ", ".join(missing)
+                raw = get_candles(
+                    token,
+                    instrument_key,
+                    timeframe
                 )
 
-        except Exception as error:
-            st.error(str(error))
-            return
-
-        results = []
-        progress = st.progress(0)
-
-        for i, (symbol, key) in enumerate(instruments):
-            try:
-                df = get_candles(
-                    key,
-                    mode,
-                    interval
-                )
-
-                if len(df) < 60:
+                if len(raw) < 30:
                     raise ValueError(
-                        "60 candles available nahi hain."
+                        "कम से कम 30 candles चाहिए।"
                     )
 
-                data = get_signal(df)
+                df = calculate_indicators(raw)
+                result = generate_signal(df)
 
-                side = (
-                    "BUY"
-                    if data["signal"] == "BUY WATCH"
-                    else "SELL"
-                )
+                st.session_state.analysis_df = df
+                st.session_state.analysis_result = result
+                st.session_state.analysis_stock = stock_name
+                st.session_state.analysis_key = instrument_key
 
-                entry, stop, target, qty = trade_levels(
-                    data, side
-                )
+        except Exception as e:
+            st.error(f"Analysis Error: {e}")
 
-                row = {
-                    "STOCK": symbol,
-                    "TREND": data["trend"],
-                    "SIGNAL": data["signal"],
-                    "PRICE": round(data["price"], 2),
-                    "EMA 9": round(data["ema9"], 2),
-                    "EMA 20": round(data["ema20"], 2),
-                    "EMA 50": round(data["ema50"], 2),
-                    "RSI": round(data["rsi"], 1),
-                    "VOLUME": int(data["volume"]),
-                    "AVG VOLUME": int(data["avg_volume"]),
-                    "SUPPORT": round(data["support"], 2),
-                    "RESISTANCE": round(data["resistance"], 2),
-                    "ENTRY REF": round(entry, 2),
-                    "STOP LOSS": round(stop, 2),
-                    "TARGET": round(target, 2),
-                    "QTY ESTIMATE": qty,
-                    "REASON": data["reason"]
-                }
 
-                results.append(row)
+# =========================================
+# ANALYSIS RESULTS
+# =========================================
 
-            except Exception as error:
-                results.append({
-                    "STOCK": symbol,
-                    "SIGNAL": "DATA ERROR",
-                    "REASON": str(error)[:150]
-                })
+if st.session_state.analysis_result is not None:
 
-            progress.progress(
-                (i + 1) / max(1, len(instruments))
-            )
+    r = st.session_state.analysis_result
+    df = st.session_state.analysis_df
 
-        result = pd.DataFrame(results)
+    st.subheader(
+        f"{st.session_state.analysis_stock} - AI Analysis"
+    )
 
-        st.dataframe(
-            result,
-            use_container_width=True,
-            hide_index=True
+    if r["signal"] == "BUY":
+        st.success("🟢 BUY SETUP")
+
+    elif r["signal"] == "SELL":
+        st.error("🔴 SELL SETUP")
+
+    else:
+        st.warning("🟡 NO TRADE - WAIT")
+
+    a, b, c = st.columns(3)
+
+    a.metric("Entry", f"₹{r['entry']:.2f}")
+
+    b.metric(
+        "Stop Loss",
+        f"₹{r['sl']:.2f}" if r["sl"] is not None else "—"
+    )
+
+    c.metric(
+        "Target",
+        f"₹{r['target']:.2f}" if r["target"] is not None else "—"
+    )
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("EMA 9", f"{r['ema9']:.2f}")
+    b.metric("EMA 20", f"{r['ema20']:.2f}")
+    c.metric("VWAP", f"{r['vwap']:.2f}")
+    d.metric("RSI", f"{r['rsi']:.1f}")
+
+    a, b, c = st.columns(3)
+
+    a.metric("ADX", f"{r['adx']:.1f}")
+    b.metric("+DI", f"{r['plus_di']:.1f}")
+    c.metric("-DI", f"{r['minus_di']:.1f}")
+
+    a, b = st.columns(2)
+
+    a.metric("Support", f"₹{r['support']:.2f}")
+    b.metric("Resistance", f"₹{r['resistance']:.2f}")
+
+    # Risk calculation
+    st.subheader("🛡️ Risk Calculator")
+
+    if r["sl"] is not None:
+
+        risk_per_share = abs(r["entry"] - r["sl"])
+
+        risk_amount = capital * risk_percent / 100
+
+        quantity = (
+            int(risk_amount / risk_per_share)
+            if risk_per_share > 0 else 0
         )
 
-        st.download_button(
-            "Download Stock Report",
-            result.to_csv(index=False).encode("utf-8"),
-            "nifty50_report.csv",
-            "text/csv"
+        quantity_by_capital = (
+            int(capital / r["entry"])
+            if r["entry"] > 0 else 0
         )
 
+        safe_quantity = min(
+            quantity,
+            quantity_by_capital
+        )
+
+        x, y, z = st.columns(3)
+
+        x.metric("Risk Budget", f"₹{risk_amount:.2f}")
+        y.metric("Suggested Qty", safe_quantity)
+        z.metric(
+            "Estimated Value",
+            f"₹{safe_quantity * r['entry']:.2f}"
+        )
+
+        st.caption(
+            "यह अनुमान है। वास्तविक मार्जिन, चार्ज और "
+            "फिलिंग कीमत अलग हो सकती है।"
+        )
+
+    # Candlestick chart
+    st.subheader("📉 Candlestick Chart")
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Candlestick(
+        x=df["time"],
+        open=df["open"],
+        high=df["high"],
+        low=df["low"],
+        close=df["close"],
+        name="Price"
+    ))
+
+    for column, name in [
+        ("EMA_9", "EMA 9"),
+        ("EMA_20", "EMA 20"),
+        ("VWAP", "VWAP")
+    ]:
+        fig.add_trace(go.Scatter(
+            x=df["time"],
+            y=df[column],
+            name=name
+        ))
+
+    fig.update_layout(
+        template="plotly_dark",
+        height=500,
+        xaxis_rangeslider_visible=False
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("📊 Volume")
+    st.bar_chart(
+        df.set_index("time")[["volume", "VOL_AVG"]]
+    )
+
+    st.subheader("🤖 Analysis Explanation")
+
+    if r["signal"] == "BUY":
+        st.success(
+            "EMA 9 ऊपर है, Price VWAP के ऊपर है और "
+            "Momentum तथा Volume की शर्तें पूरी हुई हैं।"
+        )
+
+    elif r["signal"] == "SELL":
+        st.error(
+            "EMA 9 नीचे है, Price VWAP के नीचे है और "
+            "Bearish Momentum तथा Volume की शर्तें पूरी हुई हैं।"
+        )
+
+    else:
         st.warning(
-            "Entry last completed candle ka reference hai. "
-            "Live price confirm kiye bina trade mat lena."
+            "सभी Confirmation नहीं मिले। अभी ट्रेड से बचें।"
         )
 
+    if st.button("💾 SAVE ANALYSIS"):
+        st.session_state.journal.append({
+            "Date": datetime.now().strftime("%d-%m-%Y %H:%M"),
+            "Stock": st.session_state.analysis_stock,
+            "Signal": r["signal"],
+            "Entry": r["entry"],
+            "Stop Loss": r["sl"],
+            "Target": r["target"]
+        })
+        st.success("Analysis Saved")
 
-# ---------------- OPTIONS ----------------
-def options_analysis():
-    st.subheader("NIFTY / BANKNIFTY OPTIONS")
 
-    st.warning(
-        "Options bahut risky hain. Ye paper signals hain. "
-        "Koi real order place nahi hoga."
+# =========================================
+# REAL ORDER API
+# =========================================
+
+def place_real_order(
+    access_token,
+    instrument,
+    side,
+    product,
+    qty,
+    order_type,
+    price
+):
+
+    url = "https://api-hft.upstox.com/v3/order/place"
+
+    payload = {
+        "quantity": int(qty),
+        "product": product,
+        "validity": "DAY",
+        "price": float(price) if order_type == "LIMIT" else 0,
+        "tag": "AI" + datetime.now().strftime("%m%d%H%M%S"),
+        "instrument_token": instrument,
+        "order_type": order_type,
+        "transaction_type": side,
+        "disclosed_quantity": 0,
+        "trigger_price": 0,
+        "is_amo": False,
+        "slice": False,
+        "market_protection": -1
+    }
+
+    response = requests.post(
+        url,
+        headers=api_headers(access_token),
+        json=payload,
+        timeout=20
     )
 
-    underlying = st.selectbox(
-        "Index select karo",
-        ["NIFTY", "BANKNIFTY"]
-    )
+    response.raise_for_status()
 
-    index_key = INDEX_KEYS[underlying]
+    data = response.json()
 
-    if st.button(
-        "LOAD EXPIRY",
-        type="primary"
-    ):
+    if data.get("status") != "success":
+        raise RuntimeError(str(data))
+
+    return data
+
+
+# =========================================
+# LIVE FUNDS
+# =========================================
+
+st.divider()
+st.header("💰 UPSTOX LIVE TRADING")
+
+if token:
+
+    if st.button("🔄 CHECK AVAILABLE FUNDS"):
+
         try:
-            contracts = api_get_contracts(index_key)
-
-            if not contracts:
-                st.error("Option contracts nahi mile.")
-            else:
-                expiries = sorted(
-                    set(
-                        str(c["expiry"])
-                        for c in contracts
-                        if c.get("expiry")
-                    )
-                )
-
-                st.session_state["expiries"] = expiries
-
-        except Exception as error:
-            st.error(str(error))
-
-    expiries = st.session_state.get(
-        "expiries", []
-    )
-
-    if not expiries:
-        st.info("Pehle LOAD EXPIRY dabao.")
-        return
-
-    expiry = st.selectbox(
-        "Expiry date select karo",
-        expiries
-    )
-
-    if st.button("ANALYZE OPTIONS"):
-        try:
-            chain_data = api_get(
-                "/v2/option/chain",
-                {
-                    "instrument_key": index_key,
-                    "expiry_date": expiry
-                }
+            funds = api_get(
+                "https://api.upstox.com/v2/user/get-funds-and-margin",
+                token
             )
 
-            if not chain_data:
-                st.error("Option chain data nahi mila.")
-                return
+            equity = funds.get("data", {}).get("equity", {})
 
-            chain = pd.DataFrame(chain_data)
-
-            spot = float(
-                chain["underlying_spot_price"].dropna().iloc[0]
-            )
-
-            chain["distance"] = (
-                pd.to_numeric(chain["strike_price"]) - spot
-            ).abs()
-
-            near_atm = chain.sort_values(
-                "distance"
-            ).head(9)
-
-            rows = []
-
-            call_oi = 0
-            put_oi = 0
-
-            for _, item in chain.iterrows():
-                ce = (
-                    item.get("call_options") or {}
-                ).get("market_data", {}) or {}
-
-                pe = (
-                    item.get("put_options") or {}
-                ).get("market_data", {}) or {}
-
-                call_oi += float(ce.get("oi") or 0)
-                put_oi += float(pe.get("oi") or 0)
-
-            for _, item in near_atm.iterrows():
-                ce = (
-                    item.get("call_options") or {}
-                ).get("market_data", {}) or {}
-
-                pe = (
-                    item.get("put_options") or {}
-                ).get("market_data", {}) or {}
-
-                rows.append({
-                    "STRIKE": item["strike_price"],
-                    "CE LTP": ce.get("ltp"),
-                    "CE VOLUME": ce.get("volume"),
-                    "CE OI": ce.get("oi"),
-                    "CE BID": ce.get("bid_price"),
-                    "CE ASK": ce.get("ask_price"),
-                    "PE LTP": pe.get("ltp"),
-                    "PE VOLUME": pe.get("volume"),
-                    "PE OI": pe.get("oi"),
-                    "PE BID": pe.get("bid_price"),
-                    "PE ASK": pe.get("ask_price")
-                })
-
-            pcr = (
-                put_oi / call_oi
-                if call_oi > 0 else 0
+            st.metric(
+                "Available Margin",
+                f"₹{equity.get('available_margin', 0):,.2f}"
             )
 
             st.metric(
-                "INDEX SPOT",
-                f"₹{spot:,.2f}"
+                "Used Margin",
+                f"₹{equity.get('used_margin', 0):,.2f}"
             )
 
-            st.metric(
-                "PUT / CALL OI RATIO",
-                round(pcr, 2)
-            )
-
-            st.write("ATM ke aas-paas ke contracts")
-
-            st.dataframe(
-                pd.DataFrame(rows),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.info(
-                "Option chain load ho gayi. Sirf PCR ya OI se "
-                "BUY signal nahi lena. Index trend, premium, "
-                "volume aur bid-ask spread bhi check karo."
-            )
-
-            st.write("Selected expiry:", expiry)
-
-            st.warning(
-                "CE/PE BUY ya EXIT ka final paper signal tabhi "
-                "banao jab index trend aur option premium dono "
-                "confirm hon. Is version mein automatic option "
-                "entry recommend nahi ki ja rahi."
-            )
-
-        except Exception as error:
-            st.error(f"Option chain error: {error}")
+        except Exception as e:
+            st.error(f"Funds API Error: {e}")
 
 
-def api_get_contracts(index_key):
-    return api_get(
-        "/v2/option/contract",
-        {"instrument_key": index_key}
-    )
+# =========================================
+# ORDER PANEL
+# =========================================
 
+st.subheader("📝 REAL ORDER TICKET")
 
-# ---------------- MAIN MENU ----------------
-menu = st.radio(
-    "SELECT TRADING MODE",
-    [
-        "NIFTY 50 DAILY",
-        "INTRADAY",
-        "SWING",
-        "OPTIONS"
-    ],
-    horizontal=True
+st.warning(
+    "नीचे का Order वास्तविक पैसे का है। "
+    "AI Signal अपने आप Order नहीं भेजता।"
 )
 
-if menu == "NIFTY 50 DAILY":
-    run_stock_scanner("Swing")
+order_stock = st.text_input(
+    "Order Stock Name",
+    value=(
+        st.session_state.get("analysis_stock", stock_name)
+    )
+)
 
-elif menu == "INTRADAY":
-    run_stock_scanner("Intraday")
+order_instrument = st.text_input(
+    "Order Instrument Key",
+    value=(
+        st.session_state.get("analysis_key", instrument_key)
+    )
+)
 
-elif menu == "SWING":
-    run_stock_scanner("Swing")
+col1, col2 = st.columns(2)
 
-elif menu == "OPTIONS":
-    options_analysis()
+with col1:
+
+    side = st.selectbox(
+        "BUY / SELL",
+        ["BUY", "SELL"]
+    )
+
+    product = st.selectbox(
+        "Trading Product",
+        ["I", "D"],
+        format_func=lambda x:
+            "Intraday" if x == "I" else "Delivery"
+    )
+
+    qty = st.number_input(
+        "Quantity",
+        min_value=1,
+        max_value=10000,
+        value=1
+    )
+
+with col2:
+
+    order_type = st.selectbox(
+        "Order Type",
+        ["LIMIT", "MARKET"]
+    )
+
+    limit_price = st.number_input(
+        "Limit Price ₹",
+        min_value=0.0,
+        value=0.0,
+        step=0.05
+    )
+
+    if order_type == "MARKET":
+        st.info("Market price पर Order भेजा जाएगा।")
+
+# Show approximate value
+if order_type == "LIMIT" and limit_price > 0:
+    st.metric(
+        "Approximate Order Value",
+        f"₹{qty * limit_price:,.2f}"
+    )
+
+# =========================================
+# FINAL CONFIRMATION
+# =========================================
+
+st.subheader("🔐 FINAL CONFIRMATION")
+
+agree1 = st.checkbox(
+    "मैंने Stock, Instrument Key और Quantity जाँच ली है।"
+)
+
+agree2 = st.checkbox(
+    "मैं समझता हूँ कि यह वास्तविक पैसे का Order है।"
+)
+
+agree3 = st.checkbox(
+    "मैंने Funds / Holdings और Order Type जाँच लिया है।"
+)
+
+confirmation = st.text_input(
+    'Order भेजने के लिए CONFIRM ORDER लिखें'
+)
+
+valid = (
+    bool(token)
+    and bool(order_instrument.strip())
+    and agree1
+    and agree2
+    and agree3
+    and confirmation == "CONFIRM ORDER"
+    and qty >= 1
+    and (
+        order_type == "MARKET"
+        or limit_price > 0
+    )
+)
+
+if st.session_state.order_locked:
+    st.error(
+        "Order attempt पहले हो चुका है। "
+        "Order Book जाँचने के बाद ही नया Order Unlock करें।"
+    )
+
+if st.button(
+    "🚨 PLACE REAL MONEY ORDER",
+    type="primary",
+    disabled=(not valid or st.session_state.order_locked)
+):
+
+    # Lock before making the network request.
+    st.session_state.order_locked = True
+
+    try:
+
+        with st.spinner("Upstox को Order भेजा जा रहा है..."):
+
+            result = place_real_order(
+                access_token=token,
+                instrument=order_instrument.strip(),
+                side=side,
+                product=product,
+                qty=qty,
+                order_type=order_type,
+                price=limit_price
+            )
+
+        order_ids = result.get(
+            "data", {}
+        ).get("order_ids", [])
+
+        st.session_state.last_order = {
+            "stock": order_stock,
+            "side": side,
+            "quantity": qty,
+            "order_ids": order_ids
+        }
+
+        st.success("Order Request Upstox ने स्वीकार की है।")
+
+        for order_id in order_ids:
+            st.code(f"Order ID: {order_id}")
+
+        st.warning(
+            "यह Fill Confirmation नहीं है। "
+            "Order Book में वास्तविक Status जाँचें।"
+        )
+
+    except Exception as e:
+
+        st.error(f"Order API Error: {e}")
+
+        st.warning(
+            "यह पता नहीं हो सकता कि अनुरोध Exchange तक पहुँचा "
+            "या नहीं। दोबारा Order भेजने से पहले Order Book जाँचें।"
+        )
+
+
+# =========================================
+# ORDER BOOK
+# =========================================
+
+st.divider()
+st.subheader("📋 TODAY'S ORDER BOOK")
+
+if token and st.button("🔄 REFRESH ORDER BOOK"):
+
+    try:
+
+        order_data = api_get(
+            "https://api.upstox.com/v2/order/retrieve-all",
+            token
+        )
+
+        orders = order_data.get("data", [])
+
+        if orders:
+
+            order_df = pd.DataFrame(orders)
+
+            columns = [
+                "trading_symbol",
+                "transaction_type",
+                "quantity",
+                "filled_quantity",
+                "average_price",
+                "status",
+                "order_id"
+            ]
+
+            available = [
+                c for c in columns if c in order_df.columns
+            ]
+
+            st.dataframe(
+                order_df[available],
+                use_container_width=True
+            )
+
+        else:
+            st.info("आज कोई Order नहीं मिला।")
+
+    except Exception as e:
+        st.error(f"Order Book Error: {e}")
+
+
+# =========================================
+# TRADING JOURNAL
+# =========================================
+
+st.divider()
+st.subheader("📒 TRADING JOURNAL")
+
+if st.session_state.journal:
+
+    journal_df = pd.DataFrame(
+        st.session_state.journal
+    )
+
+    st.dataframe(
+        journal_df,
+        use_container_width=True
+    )
+
+    st.download_button(
+        "DOWNLOAD JOURNAL CSV",
+        journal_df.to_csv(index=False),
+        file_name="upstox_trading_journal.csv",
+        mime="text/csv"
+    )
+
+else:
+    st.info("अभी कोई Analysis Save नहीं है।")
+
+
+# =========================================
+# ORDER LOCK RESET
+# =========================================
 
 st.divider()
 
+st.subheader("🔓 ORDER CONTROL")
+
 st.caption(
-    "Research and paper-trading dashboard only. "
-    "No automatic orders. No guaranteed profit. "
-    "Verify every signal before trading."
+    "Order Book जाँचने के बाद ही अगला Order Unlock करें।"
 )
+
+if st.button("UNLOCK
